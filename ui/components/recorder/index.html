@@ -1,0 +1,285 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root {
+    --violet: #7c5cff; --cyan: #22d3ee; --pink: #ff5ca8;
+    --text: #e8ebff; --muted: #98a2c8; --line: rgba(148,163,255,0.2);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; background: transparent; color: var(--text);
+    font-family: Inter, 'Segoe UI', system-ui, sans-serif; overflow: hidden;
+  }
+  #wrap {
+    display: flex; align-items: center; gap: 16px;
+    padding: 12px 14px; border-radius: 18px;
+    border: 1px solid var(--line);
+    background: linear-gradient(160deg, rgba(22,27,48,0.86), rgba(9,12,23,0.9));
+  }
+  #mic {
+    position: relative; width: 62px; height: 62px; flex: 0 0 62px;
+    border-radius: 50%; border: none; cursor: pointer;
+    background: radial-gradient(circle at 35% 30%, #8f74ff, #5b3ff0 60%, #3a25a8);
+    box-shadow: 0 12px 30px -12px rgba(124,92,255,0.95);
+    display: grid; place-items: center; transition: transform .18s ease, filter .18s ease;
+  }
+  #mic:hover { transform: translateY(-1px) scale(1.03); filter: brightness(1.07); }
+  #mic:focus-visible { outline: 3px solid var(--cyan); outline-offset: 3px; }
+  #mic.recording {
+    background: radial-gradient(circle at 35% 30%, #ff86bd, #e0357f 60%, #9c1350);
+    box-shadow: 0 0 0 0 rgba(255,92,168,0.6);
+    animation: pulse 1.6s ease-out infinite;
+  }
+  #mic[disabled] { opacity: .55; cursor: progress; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(255,92,168,.55); }
+    70% { box-shadow: 0 0 0 16px rgba(255,92,168,0); }
+    100% { box-shadow: 0 0 0 0 rgba(255,92,168,0); }
+  }
+  #mic svg { width: 26px; height: 26px; fill: #fff; pointer-events: none; }
+  #body { flex: 1; min-width: 0; }
+  #row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  #status { font-size: 13px; font-weight: 600; letter-spacing: .01em; }
+  #timer { font: 600 12px 'JetBrains Mono', ui-monospace, monospace; color: var(--muted); }
+  #meter { width: 100%; height: 34px; margin-top: 4px; display: block; }
+  #hint { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+  #hint.error { color: #ffb3b3; }
+  #toggle { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+  #toggle input { accent-color: #7c5cff; }
+  @media (prefers-reduced-motion: reduce) { #mic.recording { animation: none; } }
+</style>
+</head>
+<body>
+<div id="wrap" role="group" aria-label="Voice recorder">
+  <button id="mic" aria-label="Start recording your voice" title="Record">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3.5 3.5 0 0 0 3.5-3.5V6a3.5 3.5 0 1 0-7 0v5.5A3.5 3.5 0 0 0 12 15Zm6-3.5a1 1 0 1 1 2 0 8 8 0 0 1-7 7.93V22a1 1 0 1 1-2 0v-2.57a8 8 0 0 1-7-7.93 1 1 0 1 1 2 0 6 6 0 0 0 12 0Z"/></svg>
+  </button>
+  <div id="body">
+    <div id="row"><span id="status">Tap to speak</span><span id="timer">00:00</span></div>
+    <canvas id="meter" aria-hidden="true"></canvas>
+    <div id="hint">Speak naturally. I stop on my own when you pause.</div>
+    <label id="toggle"><input type="checkbox" id="autostop" checked /> auto-stop after a pause</label>
+  </div>
+</div>
+<script>
+(() => {
+  const mic = document.getElementById('mic');
+  const statusEl = document.getElementById('status');
+  const hint = document.getElementById('hint');
+  const timerEl = document.getElementById('timer');
+  const canvas = document.getElementById('meter');
+  const autostop = document.getElementById('autostop');
+  const ctx2d = canvas.getContext('2d');
+
+  const post = (type, payload) => {
+    window.parent.postMessage({ isStreamlitMessage: true, type, ...payload }, '*');
+  };
+  const setHeight = (h) => post('streamlit:setFrameHeight', { height: h });
+  post('streamlit:componentReady', { apiVersion: 1 });
+
+  let stream = null, recorder = null, chunks = [], audioCtx = null, analyser = null;
+  let raf = 0, startedAt = 0, speechSeenAt = 0, silenceSince = 0, stopping = false;
+  let peakSeen = 0;
+
+  function sizeCanvas() {
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = canvas.clientWidth * ratio;
+    canvas.height = 34 * ratio;
+    ctx2d.setTransform(ratio, 0, 0, ratio, 0, 0);
+  }
+  sizeCanvas();
+  window.addEventListener('resize', () => { sizeCanvas(); setHeight(document.body.scrollHeight); });
+  setHeight(document.body.scrollHeight);
+
+  const bars = 44;
+  function draw(level) {
+    const w = canvas.clientWidth, h = 34;
+    ctx2d.clearRect(0, 0, w, h);
+    const now = performance.now() / 1000;
+    for (let i = 0; i < bars; i++) {
+      const phase = Math.sin(now * 2.2 + i * 0.35) * 0.5 + 0.5;
+      const magnitude = Math.max(0.06, Math.min(1, level * (0.55 + phase * 0.9)));
+      const barH = 3 + magnitude * (h - 6);
+      const x = (w / bars) * i + 1.5;
+      const grad = ctx2d.createLinearGradient(0, h, 0, 0);
+      grad.addColorStop(0, 'rgba(34,211,238,0.85)');
+      grad.addColorStop(1, 'rgba(124,92,255,0.95)');
+      ctx2d.fillStyle = grad;
+      ctx2d.beginPath();
+      ctx2d.roundRect(x, h - barH, (w / bars) - 3, barH, 2);
+      ctx2d.fill();
+    }
+  }
+  draw(0);
+
+  function fmt(ms) {
+    const total = Math.floor(ms / 1000);
+    return String(Math.floor(total / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0');
+  }
+
+  function loop() {
+    if (!analyser) return;
+    const data = new Uint8Array(analyser.fftSize);
+    analyser.getByteTimeDomainData(data);
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) {
+      const v = (data[i] - 128) / 128;
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / data.length);
+    peakSeen = Math.max(peakSeen, rms);
+    draw(Math.min(1, rms * 6));
+
+    const elapsed = Date.now() - startedAt;
+    timerEl.textContent = fmt(elapsed);
+    if (elapsed > 600 && rms > 0.035) speechSeenAt = Date.now();
+    if (rms < 0.018) silenceSince = silenceSince || Date.now(); else silenceSince = 0;
+
+    const quietFor = silenceSince ? Date.now() - silenceSince : 0;
+    if (autostop.checked && !stopping && speechSeenAt && quietFor > 1300 && elapsed > 1200) {
+      stop(true);
+      return;
+    }
+    if (autostop.checked && !stopping && !speechSeenAt && elapsed > 6000) {
+      stop(true);
+      return;
+    }
+    raf = requestAnimationFrame(loop);
+  }
+
+  function pickMime() {
+    const options = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+    for (const type of options) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported(type)) return type;
+    }
+    return '';
+  }
+
+  async function start() {
+    hint.classList.remove('error');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      hint.textContent = 'This browser has no microphone API. Use the upload option below instead.';
+      hint.classList.add('error');
+      return;
+    }
+    mic.disabled = true;
+    statusEl.textContent = 'Asking for the mic…';
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+    } catch (error) {
+      mic.disabled = false;
+      statusEl.textContent = 'Microphone unavailable';
+      const name = error && error.name ? error.name : 'Error';
+      hint.textContent =
+        name === 'NotAllowedError'
+          ? 'Microphone blocked. Allow mic access for 127.0.0.1 in the browser site settings, then tap again.'
+          : name === 'NotFoundError'
+          ? 'No microphone was found on this computer. Plug one in, or upload an audio file instead.'
+          : 'Could not start the mic (' + name + '). You can upload an audio file instead.';
+      hint.classList.add('error');
+      return;
+    }
+
+    const mime = pickMime();
+    recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    chunks = [];
+    recorder.ondataavailable = (event) => { if (event.data && event.data.size) chunks.push(event.data); };
+    recorder.onstop = finish;
+
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+
+    startedAt = Date.now();
+    speechSeenAt = 0; silenceSince = 0; stopping = false; peakSeen = 0;
+    mic.classList.add('recording');
+    mic.setAttribute('aria-label', 'Stop recording');
+    statusEl.textContent = 'Listening…';
+    hint.textContent = 'Speak naturally. I stop on my own when you pause.';
+    recorder.start(200);
+    loop();
+    mic.disabled = false;
+  }
+
+  function stop(auto) {
+    if (!recorder || stopping) return;
+    stopping = true;
+    statusEl.textContent = auto ? 'Got it…' : 'Finishing…';
+    try { recorder.stop(); } catch (e) { /* already stopped */ }
+  }
+
+  function finish() {
+    cancelAnimationFrame(raf);
+    mic.classList.remove('recording');
+    mic.setAttribute('aria-label', 'Start recording your voice');
+    if (stream) stream.getTracks().forEach((track) => track.stop());
+    if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
+    analyser = null;
+
+    const mime = (recorder && recorder.mimeType) || 'audio/webm';
+    const blob = new Blob(chunks, { type: mime });
+    const duration = Date.now() - startedAt;
+    if (!blob.size || duration < 500) {
+      statusEl.textContent = 'Too short';
+      hint.textContent = 'That was very quick — hold the mic and speak a full sentence.';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const dataUrl = String(reader.result || '');
+      const base64 = dataUrl.split(',')[1] || '';
+      statusEl.textContent = 'Sent';
+      hint.textContent = 'Transcribed by ElevenLabs. Tap again for another turn.';
+      timerEl.textContent = fmt(duration);
+      post('streamlit:setComponentValue', {
+        value: {
+          audio_b64: base64,
+          mime,
+          duration_ms: duration,
+          peak: Number(peakSeen.toFixed(3)),
+          filename: mime.includes('mp4') ? 'speech.mp4' : 'speech.webm'
+        },
+        dataType: 'json'
+      });
+    };
+    reader.readAsDataURL(blob);
+  }
+
+  mic.addEventListener('click', () => {
+    if (recorder && recorder.state === 'recording') {
+      stop(false);
+    } else {
+      start();
+    }
+  });
+  // Streamlit sends args on every render; when a new chain is requested (the
+  // "Speak again" button), open the mic without another tap.
+  let autostarted = false;
+  function onRender(event) {
+    const args = (event && event.data && event.data.args) || {};
+    setHeight(document.body.scrollHeight);
+    if (args.autostart && !autostarted) {
+      autostarted = true;
+      setTimeout(() => { if (!recorder) start(); }, 400);
+    }
+  }
+  window.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'streamlit:render') onRender(event);
+  });
+  window.addEventListener('keydown', (event) => {
+    if (event.code === 'Space' && document.activeElement === mic) {
+      event.preventDefault();
+      mic.click();
+    }
+  });
+})();
+</script>
+</body>
+</html>

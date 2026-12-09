@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+data/
+logs/
+*.log
+
+# Vendored third-party agent repositories and scratch folders (not part of this project).
+user ai agents/
+To Remove/
+
+*.db
+*.db-wal
+*.db-shm

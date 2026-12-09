@@ -1,0 +1,68 @@
+<!doctype html>
+<html><head><meta charset="utf-8"/>
+<style>
+  html,body{margin:0;background:#0b0d12;color:#e8ebff;font-family:Inter,sans-serif;overflow:hidden}
+  #wrap{position:relative;width:100%;height:100%;min-height:220px}
+  video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1);border-radius:12px}
+  canvas{position:absolute;inset:0;pointer-events:none;transform:scaleX(-1)}
+  #status{position:absolute;left:10px;bottom:10px;padding:6px 10px;border-radius:8px;
+    background:rgba(0,0,0,.55);font:600 11px/1.2 monospace;letter-spacing:.04em}
+  #hint{position:absolute;right:10px;bottom:10px;padding:6px 10px;border-radius:8px;
+    background:rgba(0,0,0,.45);font:500 10px/1.2 sans-serif;max-width:55%}
+</style></head>
+<body>
+<div id="wrap">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="status">starting camera…</div>
+  <div id="hint">Raise one hand. Move your index finger up/down to scroll. Pinch to click.</div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466124/drawing_utils.js"></script>
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const status = document.getElementById('status');
+let lastY = null;
+let pinch = false;
+
+function resize(){ canvas.width = video.videoWidth || 640; canvas.height = video.videoHeight || 480; }
+video.addEventListener('loadedmetadata', resize);
+
+const hands = new Hands({locateFile: (f)=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`});
+hands.setOptions({maxNumHands:1, modelComplexity:0, minDetectionConfidence:0.6, minTrackingConfidence:0.5});
+hands.onResults((res)=>{
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  if (!res.multiHandLandmarks || !res.multiHandLandmarks.length){ status.textContent='no hand'; lastY=null; return; }
+  const lm = res.multiHandLandmarks[0];
+  if (window.drawConnectors) drawConnectors(ctx, lm, HAND_CONNECTIONS, {color:'#22d3ee', lineWidth:2});
+  if (window.drawLandmarks) drawLandmarks(ctx, lm, {color:'#ff5ca8', lineWidth:1, radius:3});
+  const idx = lm[8];
+  const thumb = lm[4];
+  const d = Math.hypot(idx.x-thumb.x, idx.y-thumb.y);
+  const nowPinch = d < 0.05;
+  if (nowPinch && !pinch){
+    try { window.parent.postMessage({type:'radha-gesture', action:'click'}, '*'); } catch(e){}
+    status.textContent = 'pinch · click';
+  }
+  pinch = nowPinch;
+  if (!pinch){
+    if (lastY !== null){
+      const delta = (idx.y - lastY) * 900;
+      if (Math.abs(delta) > 2){
+        try { window.parent.scrollBy(0, delta); } catch(e){}
+        status.textContent = `scroll ${(delta>0?'down':'up')}`;
+      }
+    }
+    lastY = idx.y;
+  } else { lastY = null; }
+});
+
+const camera = new Camera(video, {
+  onFrame: async ()=>{ await hands.send({image:video}); },
+  width: 640, height: 480
+});
+camera.start().then(()=>{ status.textContent='camera live'; }).catch((e)=>{ status.textContent='camera blocked: '+e.message; });
+</script></body></html>
